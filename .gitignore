@@ -1,0 +1,20 @@
+# Installed packages and build output
+*.jar
+dependency-reduced-pom.xml
+
+# TLA+ model checker output
+states/
+*_TTrace_*
+*.tlc
+*.old
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/
+*.iml
+
+# Secrets
+.env
+.env.*
+*.pem
