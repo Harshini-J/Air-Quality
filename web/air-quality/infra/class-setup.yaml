@@ -1,0 +1,577 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  One-time class setup, deployed by the instructor (as admin, e.g. from CloudShell) in the EMR
+  cluster's region. Creates everything students share, and the guardrails that let students
+  deploy template.yaml without administrator access:
+    - a "students" IAM group whose members may only manage stacks named <their-user-name>-*,
+      and only through the deployer role below;
+    - the CloudFormation service role (deployer) that actually creates their resources;
+    - a permissions boundary capping any IAM role a student's stack creates;
+    - one shared Lambda security group allowed into HBase REST and MSK, and a bucket for Lambda code;
+    - one shared Cognito user pool (Google sign-in, @uchicago.edu only) that every student's app logs in with.
+  Student user names must start with StudentPrefix (infra/add-student.sh enforces this).
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC of the EMR cluster.
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets in that VPC for students' Lambda network interfaces (the EMR subnet works).
+  EmrMasterSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: The EMR primary node's security group (ElasticMapReduce-master).
+  HBaseRestUrl:
+    Type: String
+    Description: HBase REST base URL on the primary node's PRIVATE DNS name, e.g. http://ip-172-31-16-247.ec2.internal:8070
+    AllowedPattern: '^http://[^/]+:[0-9]+$'
+  HBaseRestPort:
+    Type: Number
+    Default: 8070
+    Description: Port in HBaseRestUrl.
+  WebAclArn:
+    Type: String
+    Default: ''
+    Description: CloudFront-scope WAF web ACL from waf.yaml (us-east-1), shared by every student's distribution. Empty = none.
+  MskClusterName:
+    Type: String
+    Default: MSC53014-MSK-2
+    Description: >
+      Name of the class MSK cluster (aws kafka list-clusters-v2). Its ARN, IAM brokers and security group
+      are looked up from it (MskLookup below), and IAM auth must be on.
+  MskIamPort:
+    Type: Number
+    Default: 9098
+    Description: MSK broker port for IAM auth.
+  WeatherTopic:
+    Type: String
+    Default: weather-reports
+    Description: Kafka topic that students' apps publish weather reports to. It must already exist.
+  CognitoDomainPrefix:
+    Type: String
+    Default: mpcs53014
+    AllowedPattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
+    Description: >
+      Prefix of the shared login domain, https://<prefix>.auth.<region>.amazoncognito.com. Must be unused
+      in the region, and may not contain aws, amazon or cognito. Register
+      https://<prefix>.auth.<region>.amazoncognito.com/oauth2/idpresponse as the Google client's redirect URI.
+  GoogleOAuthSecretName:
+    Type: String
+    Default: webapp-class/google-oauth
+    Description: >
+      Secrets Manager secret holding the Google OAuth client as JSON with client_id and client_secret
+      (the "web" object of the JSON file Google lets you download). Created once by hand; see the README.
+  AllowedEmailDomain:
+    Type: String
+    Default: uchicago.edu
+    AllowedPattern: '^[a-z0-9.-]+\.[a-z]+$'
+    Description: Only Google accounts with an email at this domain (or a subdomain) may sign in and submit.
+  StudentPrefix:
+    Type: String
+    Default: student-
+    AllowedPattern: '^[a-z][a-z0-9-]*-$'
+    Description: Every student IAM user name, and so every student stack and resource name, starts with this.
+
+Conditions:
+  HasWebAcl: !Not [!Equals [!Ref WebAclArn, '']]
+
+Resources:
+  # ---------- Shared network: one security group for all students' Lambdas ----------
+  StudentLambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      # Don't edit the description: AWS can't change it in place, so CloudFormation replaces the
+      # group, and every student's Lambda loses HBase access until they rerun infra/deploy.sh.
+      GroupDescription: Student web app Lambdas - may reach HBase REST and MSK only
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: !Ref HBaseRestPort
+          ToPort: !Ref HBaseRestPort
+          DestinationSecurityGroupId: !Ref EmrMasterSecurityGroupId
+          Description: HBase REST on the EMR primary node
+        - IpProtocol: tcp
+          FromPort: !Ref MskIamPort
+          ToPort: !Ref MskIamPort
+          DestinationSecurityGroupId: !GetAtt MskLookup.SecurityGroupId
+          Description: MSK brokers with IAM auth
+
+  # A single rule on the EMR security group, however many students there are.
+  EmrRestIngressFromStudents:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref EmrMasterSecurityGroupId
+      IpProtocol: tcp
+      FromPort: !Ref HBaseRestPort
+      ToPort: !Ref HBaseRestPort
+      SourceSecurityGroupId: !Ref StudentLambdaSecurityGroup
+      Description: HBase REST from student web app Lambdas
+
+  # ---------- MSK: look up the class cluster's settings by name ----------
+  # A custom resource: CloudFormation runs MskLookupFunction on create and on every change to
+  # ClusterName, and its results are read with !GetAtt MskLookup.<ClusterArn | BootstrapBrokersIam |
+  # SecurityGroupId>. After recreating the cluster under the same name, bump Refresh to look again.
+  MskLookup:
+    Type: Custom::MskLookup
+    Properties:
+      ServiceToken: !GetAtt MskLookupFunction.Arn
+      ClusterName: !Ref MskClusterName
+      Refresh: 1
+
+  MskLookupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: read-msk-cluster
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [kafka:ListClustersV2, kafka:GetBootstrapBrokers]
+                Resource: '*'
+
+  MskLookupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: CloudFormation custom resource - looks up an MSK cluster's ARN, IAM brokers and security group by name
+      Runtime: nodejs22.x
+      Architectures: [arm64]
+      MemorySize: 128
+      Timeout: 30
+      Handler: index.handler
+      Role: !GetAtt MskLookupRole.Arn
+      Code:
+        ZipFile: |
+          // Always answers CloudFormation, even on errors; otherwise the stack waits for an hour.
+          exports.handler = async (event) => {
+            const name = event.ResourceProperties.ClusterName;
+            let status = 'SUCCESS', reason = '', data = {};
+            try {
+              if (event.RequestType !== 'Delete') {
+                const { KafkaClient, ListClustersV2Command, GetBootstrapBrokersCommand } = require('@aws-sdk/client-kafka');
+                const kafka = new KafkaClient({});
+                const { ClusterInfoList = [] } = await kafka.send(new ListClustersV2Command({ ClusterNameFilter: name }));
+                const cluster = ClusterInfoList.find((c) => c.ClusterName === name);
+                if (!cluster) throw new Error(`No MSK cluster named ${name} in this region.`);
+                const p = cluster.Provisioned ?? {};
+                if (!p.ClientAuthentication?.Sasl?.Iam?.Enabled) throw new Error(`IAM authentication is off on MSK cluster ${name}.`);
+                const brokers = await kafka.send(new GetBootstrapBrokersCommand({ ClusterArn: cluster.ClusterArn }));
+                if (!brokers.BootstrapBrokerStringSaslIam) throw new Error(`MSK cluster ${name} has no IAM brokers.`);
+                data = {
+                  ClusterArn: cluster.ClusterArn,
+                  BootstrapBrokersIam: brokers.BootstrapBrokerStringSaslIam,
+                  SecurityGroupId: p.BrokerNodeGroupInfo.SecurityGroups[0],
+                };
+              }
+            } catch (err) {
+              console.error(err);
+              status = 'FAILED';
+              reason = err.message;
+            }
+            await fetch(event.ResponseURL, {
+              method: 'PUT',
+              headers: { 'content-type': '' },
+              body: JSON.stringify({
+                Status: status,
+                Reason: reason || 'See the MskLookupFunction log',
+                PhysicalResourceId: event.PhysicalResourceId ?? `msk-lookup-${name}`,
+                StackId: event.StackId,
+                RequestId: event.RequestId,
+                LogicalResourceId: event.LogicalResourceId,
+                Data: data,
+              }),
+            });
+          };
+
+  MskLookupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${MskLookupFunction}'
+      RetentionInDays: 14
+
+  # Likewise one rule on the MSK brokers' security group.
+  MskIngressFromStudents:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt MskLookup.SecurityGroupId
+      IpProtocol: tcp
+      FromPort: !Ref MskIamPort
+      ToPort: !Ref MskIamPort
+      SourceSecurityGroupId: !Ref StudentLambdaSecurityGroup
+      Description: Kafka (IAM auth) from student web app Lambdas
+
+  # ---------- Shared login: one Cognito user pool, Google sign-in only ----------
+  # One pool means one login domain and one redirect URI to register with Google, and the Google
+  # client secret stays here. Each student's stack adds its own app client (with its own
+  # CloudFront callback URLs) to this pool.
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      UsernameAttributes: [email]
+      Schema:
+        # Attributes mapped from Google must be mutable, so Cognito can refresh them at each sign-in.
+        - { Name: email, AttributeDataType: String, Required: true, Mutable: true }
+      # No password sign-up: users can only arrive through Google (federated users are still
+      # created automatically on their first sign-in).
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - { Name: admin_only, Priority: 1 }
+      LambdaConfig:
+        PreSignUp: !GetAtt PreSignUpFunction.Arn
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      UserPoolId: !Ref UserPool
+      Domain: !Ref CognitoDomainPrefix
+      ManagedLoginVersion: 1 # the classic hosted UI; the app sends users straight on to Google anyway
+
+  GoogleIdentityProvider:
+    Type: AWS::Cognito::UserPoolIdentityProvider
+    Properties:
+      UserPoolId: !Ref UserPool
+      ProviderName: Google
+      ProviderType: Google
+      ProviderDetails:
+        # Read from Secrets Manager at deploy time, so the secret never passes through a command line.
+        client_id: !Sub '{{resolve:secretsmanager:${GoogleOAuthSecretName}:SecretString:client_id}}'
+        client_secret: !Sub '{{resolve:secretsmanager:${GoogleOAuthSecretName}:SecretString:client_secret}}'
+        authorize_scopes: openid email profile
+      AttributeMapping:
+        email: email
+        email_verified: email_verified
+
+  # Runs before Cognito creates a user (including on a Google user's first sign-in) and refuses
+  # anyone outside AllowedEmailDomain. Google's hd= hint only filters the account picker, so this
+  # is the real check at sign-up. The submit Lambda (api/core) checks again on every report.
+  PreSignUpRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+
+  PreSignUpFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Cognito pre sign-up trigger - only emails at AllowedEmailDomain may sign up
+      Runtime: nodejs22.x
+      Architectures: [arm64]
+      MemorySize: 128
+      Timeout: 5
+      Handler: index.handler
+      Role: !GetAtt PreSignUpRole.Arn
+      Environment:
+        Variables:
+          ALLOWED_EMAIL_DOMAIN: !Ref AllowedEmailDomain
+      # Same rule as isAllowedEmail in api/core/validate.js, inline so this stack needs no packaging.
+      Code:
+        ZipFile: |
+          exports.handler = async (event) => {
+            const domain = process.env.ALLOWED_EMAIL_DOMAIN.toLowerCase();
+            const email = String(event.request.userAttributes.email ?? '');
+            const host = email.slice(email.lastIndexOf('@') + 1).toLowerCase();
+            if (email.lastIndexOf('@') < 1 || (host !== domain && !host.endsWith('.' + domain))) {
+              throw new Error(`Please sign in with your @${domain} Google account.`);
+            }
+            return event;
+          };
+
+  PreSignUpLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${PreSignUpFunction}'
+      RetentionInDays: 14
+
+  PreSignUpInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PreSignUpFunction
+      Action: lambda:InvokeFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+  # ---------- Where `aws cloudformation package` uploads Lambda code (one folder per student) ----------
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-code-zips
+            Status: Enabled
+            ExpirationInDays: 30
+
+  # ---------- The most any role created by a student's stack can ever do ----------
+  # Same rights as AWSLambdaVPCAccessExecutionRole, plus MSK writes for the weather-report
+  # Lambda (whose own role narrows them to one cluster and topic). Attaching a broader policy to such a role has no effect beyond this.
+  StudentPermissionsBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub '${AWS::StackName}-student-boundary'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: LambdaLogs
+            Effect: Allow
+            Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+            Resource: '*'
+          - Sid: LambdaVpcNetworking
+            Effect: Allow
+            Action:
+              - ec2:CreateNetworkInterface
+              - ec2:DescribeNetworkInterfaces
+              - ec2:DescribeSubnets
+              - ec2:DeleteNetworkInterface
+              - ec2:AssignPrivateIpAddresses
+              - ec2:UnassignPrivateIpAddresses
+            Resource: '*'
+          - Sid: MskWrites
+            Effect: Allow
+            Action: [kafka-cluster:Connect, kafka-cluster:DescribeCluster, kafka-cluster:DescribeTopic, kafka-cluster:WriteData]
+            Resource: '*'
+
+  # ---------- The role CloudFormation assumes to build students' stacks ----------
+  # Students never get these permissions themselves; they may only hand this role to CloudFormation.
+  DeployerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-deployer'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudformation.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build-student-stacks
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # IAM: roles must be named <prefix>* and must carry the boundary above.
+              - Sid: CreateOnlyBoundedStudentRoles
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:PutRolePermissionsBoundary
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${StudentPrefix}*'
+                Condition:
+                  StringEquals:
+                    iam:PermissionsBoundary: !Ref StudentPermissionsBoundary
+              - Sid: ManageStudentRoles
+                Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:DeleteRole
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:ListRoleTags
+                  - iam:UpdateRole
+                  - iam:UpdateRoleDescription
+                  - iam:GetRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${StudentPrefix}*'
+              - Sid: PassStudentRolesToLambdaOnly
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${StudentPrefix}*'
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: lambda.amazonaws.com
+              - Sid: NeverRemoveBoundaries
+                Effect: Deny
+                Action: iam:DeleteRolePermissionsBoundary
+                Resource: '*'
+              # Lambda + its logs, named after the student's stack.
+              - Sid: StudentFunctions
+                Effect: Allow
+                Action: lambda:*
+                Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${StudentPrefix}*'
+              - Sid: StudentLogGroups
+                Effect: Allow
+                Action: logs:*
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${StudentPrefix}*'
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${StudentPrefix}*:*'
+              - Sid: DescribeForLambdaVpcConfig
+                Effect: Allow
+                Action: [ec2:DescribeSecurityGroups, ec2:DescribeSubnets, ec2:DescribeVpcs, ec2:DescribeNetworkInterfaces, logs:DescribeLogGroups]
+                Resource: '*'
+              - Sid: ReadLambdaCode
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${ArtifactBucket.Arn}/*'
+              # S3 site buckets (CloudFormation names them <stack-name>-sitebucket-...).
+              - Sid: StudentBuckets
+                Effect: Allow
+                Action: s3:*
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::${StudentPrefix}*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${StudentPrefix}*/*'
+              # API Gateway and CloudFront ARNs are random IDs, so these can't be scoped by name.
+              - Sid: ApiGateway
+                Effect: Allow
+                Action: apigateway:* # includes TagResource, which deploy.sh's stack tags need
+                Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/*'
+              - Sid: CloudFront
+                Effect: Allow
+                Action: cloudfront:*
+                Resource: '*'
+              # Each student's stack adds its own app client to the shared user pool, and nothing else.
+              - Sid: SharedUserPoolClients
+                Effect: Allow
+                Action:
+                  - cognito-idp:CreateUserPoolClient
+                  - cognito-idp:UpdateUserPoolClient
+                  - cognito-idp:DeleteUserPoolClient
+                  - cognito-idp:DescribeUserPoolClient
+                  - cognito-idp:DescribeUserPool
+                Resource: !GetAtt UserPool.Arn
+              - Sid: UseSharedWebAcl
+                Effect: Allow
+                Action: [wafv2:GetWebACL, wafv2:GetWebACLForResource, wafv2:ListWebACLs]
+                Resource: '*'
+
+  # ---------- What students themselves may do ----------
+  StudentsGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub '${AWS::StackName}-students'
+      Policies:
+        - PolicyName: student-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # ${aws:username} is filled in per user, so one policy keeps every student to their own stacks.
+              - Sid: OwnStacks
+                Effect: Allow
+                Action: cloudformation:*
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${!aws:username}-*/*'
+              - Sid: OnlyThroughTheDeployerRole
+                Effect: Deny
+                Action: [cloudformation:CreateStack, cloudformation:UpdateStack, cloudformation:CreateChangeSet]
+                Resource: '*'
+                Condition:
+                  StringNotEquals:
+                    cloudformation:RoleArn: !GetAtt DeployerRole.Arn
+              - Sid: HandDeployerRoleToCloudFormation
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt DeployerRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+              - Sid: ReadClassSettings
+                Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Ref AWS::StackId
+              - Sid: CloudFormationGlobals
+                Effect: Allow
+                Action: [cloudformation:ValidateTemplate, cloudformation:GetTemplateSummary, cloudformation:ListStacks]
+                Resource: '*'
+              # Upload Lambda code to their own folder of the shared bucket.
+              - Sid: OwnCodeFolder
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub '${ArtifactBucket.Arn}/${!aws:username}/*'
+              - Sid: ListOwnCodeFolder
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt ArtifactBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix: ['${aws:username}/*']
+              # Publish the SPA (deploy-site.sh).
+              - Sid: OwnSiteBuckets
+                Effect: Allow
+                Action: [s3:ListBucket, s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::${!aws:username}-*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${!aws:username}-*/*'
+              - Sid: InvalidateCloudFront
+                Effect: Allow
+                Action: [cloudfront:CreateInvalidation, cloudfront:GetInvalidation]
+                Resource: '*'
+              # Debugging their own Lambda.
+              - Sid: OwnFunctions
+                Effect: Allow
+                Action: [lambda:InvokeFunction, lambda:GetFunction, lambda:GetFunctionConfiguration]
+                Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${!aws:username}-*'
+              - Sid: OwnLogs
+                Effect: Allow
+                Action: [logs:FilterLogEvents, logs:GetLogEvents, logs:DescribeLogStreams, logs:StartLiveTail]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${!aws:username}-*'
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${!aws:username}-*:*'
+              - Sid: ListLogGroups
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: '*'
+              # Rotate their own access keys.
+              - Sid: OwnAccessKeys
+                Effect: Allow
+                Action: [iam:GetUser, iam:ListAccessKeys, iam:CreateAccessKey, iam:UpdateAccessKey, iam:DeleteAccessKey]
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:user/${!aws:username}'
+
+# Read by infra/deploy.sh and deploy-site.sh, so students pass no parameters themselves.
+Outputs:
+  StudentsGroupName:
+    Value: !Ref StudentsGroup
+  StudentPrefix:
+    Value: !Ref StudentPrefix
+  DeployerRoleArn:
+    Value: !GetAtt DeployerRole.Arn
+  PermissionsBoundaryArn:
+    Value: !Ref StudentPermissionsBoundary
+  ArtifactBucket:
+    Value: !Ref ArtifactBucket
+  LambdaSecurityGroupId:
+    Value: !Ref StudentLambdaSecurityGroup
+  SubnetIds:
+    Value: !Join [',', !Ref SubnetIds]
+  HBaseRestUrl:
+    Value: !Ref HBaseRestUrl
+  WebAclArn:
+    Condition: HasWebAcl
+    Value: !Ref WebAclArn
+  MskClusterArn:
+    Value: !GetAtt MskLookup.ClusterArn
+  MskBootstrapBrokersIam:
+    Value: !GetAtt MskLookup.BootstrapBrokersIam
+  WeatherTopic:
+    Value: !Ref WeatherTopic
+  UserPoolId:
+    Value: !Ref UserPool
+  CognitoIssuer:
+    Description: Issuer of the shared pool's tokens; also the OIDC authority for the SPA
+    Value: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
+  CognitoDomain:
+    Description: Shared hosted login domain. Google's redirect URI is this plus /oauth2/idpresponse.
+    Value: !Sub 'https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com'
+  AllowedEmailDomain:
+    Value: !Ref AllowedEmailDomain

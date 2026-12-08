@@ -1,0 +1,18 @@
+{
+  "name": "air-quality-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "API over the air quality HBase tables. core/ is framework-agnostic; lambda/ is the production adapter, dev-server/ the local one.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test core/test/*.test.js lambda/*.test.js",
+    "dev": "node dev-server/server.js",
+    "mock-hbase": "node dev-server/mock-hbase.js"
+  },
+  "devDependencies": {
+    "express": "^4.21.2"
+  }
+}

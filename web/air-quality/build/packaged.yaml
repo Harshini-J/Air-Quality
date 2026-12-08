@@ -1,0 +1,287 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: "Air Quality by County — SPA on S3 + API Gateway/Lambda over HBase REST,\
+  \ all behind CloudFront. Deploy in the same region as the EMR cluster, with infra/deploy.sh,\
+  \ which stages and uploads the Lambda code, reads the shared settings from the class-setup\
+  \ stack, and runs `aws cloudformation deploy`.\n"
+Parameters:
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets in the EMR VPC for the Lambda ENIs (from the 
+      class-setup stack).
+  LambdaSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Shared security group allowed into HBase REST (from the 
+      class-setup stack).
+  HBaseRestUrl:
+    Type: String
+    Description: HBase REST base URL on the primary node's PRIVATE address, e.g.
+      http://ip-10-0-1-23.ec2.internal:8070
+    AllowedPattern: ^http://[^/]+:[0-9]+$
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ''
+    Description: Boundary policy required on any role a student creates (from 
+      the class-setup stack). Empty = none.
+  OriginVerifySecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Random secret CloudFront sends to the API; requests without it 
+      get 403. deploy.sh generates one on the first deploy.
+  WebAclArn:
+    Type: String
+    Default: ''
+    Description: ARN of the CloudFront-scope WAF web ACL from waf.yaml (deployed
+      in us-east-1). Empty = no per-IP rate limit.
+Conditions:
+  HasWebAcl:
+    Fn::Not:
+    - Fn::Equals:
+      - Ref: WebAclArn
+      - ''
+  HasBoundary:
+    Fn::Not:
+    - Fn::Equals:
+      - Ref: PermissionsBoundaryArn
+      - ''
+Resources:
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary:
+        Fn::If:
+        - HasBoundary
+        - Ref: PermissionsBoundaryArn
+        - Ref: AWS::NoValue
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: lambda.amazonaws.com
+          Action: sts:AssumeRole
+      ManagedPolicyArns:
+      - Fn::Sub: 
+          arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+  TableRowsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: GET /api/tables/... — read a row, or a page of a prefix scan,
+        from HBase REST
+      Runtime: nodejs22.x
+      Architectures:
+      - arm64
+      MemorySize: 256
+      Timeout: 10
+      Handler: lambda/tableRows.handler
+      Code:
+        S3Bucket: webapp-class-artifactbucket-mjxtotiqixx5
+        S3Key: student-harshinij/15b69a541072d7b6097f0432e73279e2
+      Role:
+        Fn::GetAtt:
+        - LambdaExecutionRole
+        - Arn
+      VpcConfig:
+        SecurityGroupIds:
+        - Ref: LambdaSecurityGroupId
+        SubnetIds:
+          Ref: SubnetIds
+      Environment:
+        Variables:
+          HBASE_REST_URL:
+            Ref: HBaseRestUrl
+          ORIGIN_VERIFY_SECRET:
+            Ref: OriginVerifySecret
+  TableRowsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName:
+        Fn::Sub: /aws/lambda/${TableRowsFunction}
+      RetentionInDays: 14
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name:
+        Fn::Sub: ${AWS::StackName}-api
+      ProtocolType: HTTP
+  HttpApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId:
+        Ref: HttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 200
+        ThrottlingRateLimit: 100
+  TableRowsIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId:
+        Ref: HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri:
+        Fn::GetAtt:
+        - TableRowsFunction
+        - Arn
+      PayloadFormatVersion: '2.0'
+  TableRowRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId:
+        Ref: HttpApi
+      RouteKey: GET /api/tables/{table}/rows/{key}
+      Target:
+        Fn::Sub: integrations/${TableRowsIntegration}
+  TableScanRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId:
+        Ref: HttpApi
+      RouteKey: GET /api/tables/{table}/rows
+      Target:
+        Fn::Sub: integrations/${TableRowsIntegration}
+  TableRowsInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName:
+        Ref: TableRowsFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn:
+        Fn::Sub: 
+          arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/GET/api/tables/*
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+        - ServerSideEncryptionByDefault:
+            SSEAlgorithm: AES256
+  SiteOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name:
+          Fn::Sub: ${AWS::StackName}-site
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket:
+        Ref: SiteBucket
+      PolicyDocument:
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: cloudfront.amazonaws.com
+          Action: s3:GetObject
+          Resource:
+            Fn::Sub: ${SiteBucket.Arn}/*
+          Condition:
+            StringEquals:
+              AWS:SourceArn:
+                Fn::Sub: 
+                  arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+  PagePathRewrite:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name:
+        Fn::Sub: ${AWS::StackName}-page-path
+      AutoPublish: true
+      FunctionConfig:
+        Comment: /<page> and /<page>/ -> /<page>/index.html
+        Runtime: cloudfront-js-2.0
+      FunctionCode: "function handler(event) {\n  var request = event.request;\n \
+        \ var uri = request.uri;\n  if (uri.charAt(uri.length - 1) === '/') {\n  \
+        \  request.uri = uri + 'index.html';\n  } else if (uri.lastIndexOf('.') <\
+        \ uri.lastIndexOf('/')) {\n    request.uri = uri + '/index.html';\n  }\n \
+        \ return request;\n}\n"
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: Air Quality by County
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        WebACLId:
+          Fn::If:
+          - HasWebAcl
+          - Ref: WebAclArn
+          - Ref: AWS::NoValue
+        Origins:
+        - Id: site
+          DomainName:
+            Fn::GetAtt:
+            - SiteBucket
+            - RegionalDomainName
+          OriginAccessControlId:
+            Fn::GetAtt:
+            - SiteOriginAccessControl
+            - Id
+          S3OriginConfig:
+            OriginAccessIdentity: ''
+        - Id: api
+          DomainName:
+            Fn::Sub: ${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
+          CustomOriginConfig:
+            OriginProtocolPolicy: https-only
+            OriginSSLProtocols:
+            - TLSv1.2
+          OriginCustomHeaders:
+          - HeaderName: X-Origin-Verify
+            HeaderValue:
+              Ref: OriginVerifySecret
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03
+          FunctionAssociations:
+          - EventType: viewer-request
+            FunctionARN:
+              Fn::GetAtt:
+              - PagePathRewrite
+              - FunctionMetadata.FunctionARN
+        CacheBehaviors:
+        - PathPattern: /api/*
+          TargetOriginId: api
+          ViewerProtocolPolicy: https-only
+          AllowedMethods:
+          - GET
+          - HEAD
+          - OPTIONS
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+          ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03
+Outputs:
+  SiteUrl:
+    Description: Public HTTPS URL of the app
+    Value:
+      Fn::Sub: https://${Distribution.DomainName}
+  SiteBucketName:
+    Value:
+      Ref: SiteBucket
+  DistributionId:
+    Value:
+      Ref: Distribution
+  TableRowsFunctionName:
+    Description: For `aws logs tail /aws/lambda/<name>`
+    Value:
+      Ref: TableRowsFunction
+  DirectApiUrl:
+    Description: Direct API Gateway URL (should return 403 — only CloudFront is 
+      let through)
+    Value:
+      Fn::Sub: https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
