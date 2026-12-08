@@ -4,6 +4,8 @@
  
 **Live app:** https://d31seoxh32a0ao.cloudfront.net
 
+**Video link:** https://uchicago.hosted.panopto.com/Panopto/Pages/Viewer.aspx?id=323d32a5-03a2-4b55-acff-b51a017e7109&start=0
+
 Air Quality by County is designed to answer two main questions for any county in the United States: how clean is the air, and when is the air quality at its worst? The application combines ten years of historical EPA air quality data (2015–2024) with live hourly readings from AirNow. It follows the Lambda Architecture, with a batch layer that processes historical EPA data, a speed layer that processes real-time AirNow readings, and a serving layer that uses HBase tables to support the web application. In addition, a Spark ML model predicts whether the next day's air quality will be Moderate or worse, and a TLA+ model verifies that each live reading is counted exactly once by the speed layer.
 
 ---
