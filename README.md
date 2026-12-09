@@ -6,6 +6,8 @@
 
 **Video link:** https://uchicago.hosted.panopto.com/Panopto/Pages/Viewer.aspx?id=323d32a5-03a2-4b55-acff-b51a017e7109&start=0
 
+**Report:** [REPORT.md](REPORT.md)
+
 Air Quality by County is designed to answer two main questions for any county in the United States: how clean is the air, and when is the air quality at its worst? The application combines ten years of historical EPA air quality data (2015–2024) with live hourly readings from AirNow. It follows the Lambda Architecture, with a batch layer that processes historical EPA data, a speed layer that processes real-time AirNow readings, and a serving layer that uses HBase tables to support the web application. In addition, a Spark ML model predicts whether the next day's air quality will be Moderate or worse, and a TLA+ model verifies that each live reading is counted exactly once by the speed layer.
 
 ---
@@ -194,6 +196,8 @@ The second experiment identified an actual issue in the implementation. Original
 
 **Running the speed layer.** The feeder is lightweight, making only one API request per hour, and runs in the background. I chose to run the Spark Streaming job on demand rather than continuously to avoid occupying resources on the shared cluster. Kafka retains the incoming readings between runs. Each run resumes from the last committed Kafka offset and processes the accumulated readings, with duplicate detection handling overlapping observations. The job runs with `--master local[2]` because processing a few thousand readings per hour does not require YARN.
 
+**Orchestration.** The three components run on different schedules. The batch layer runs as a one-time sequence of scripts that download the data, ingest it into HDFS, create clean tables, generate batch views, and load them into HBase. This process can be repeated when EPA publishes data for a new year. The feeder runs continuously in the background using its own hourly timer, while the Spark Streaming job runs on demand. Kafka retains the readings between runs, and the Spark job resumes from its last committed offsets. *Not taken:* using a scheduler such as cron or Airflow. In a production environment, I would run the feeder as a service, schedule the Spark Streaming job, and automate the yearly rebuilding of batch views. However, for this project, I kept job execution manual where possible to avoid consuming unnecessary resources on the shared class cluster.
+
 **Missing monitors.** Only 636 counties have hourly PM2.5 monitors, and 834 counties have ozone monitors. Instead of displaying an empty column without explanation, the application displays a message such as "No hourly PM2.5 monitor in this county." This helps users distinguish missing monitoring data from an application error.
 
 **Web app.** I based the application on my Week 6 weather delays by route web application. I removed components that were not needed for this project, including the flight lookup and the weather reporting form, along with its login functionality and Kafka producer. The Lambda function restricts read access to the four air quality serving tables.
@@ -291,3 +295,27 @@ Open `tla/speed_layer.tla` in VS Code with the TLA+ extension, then run "TLA+: P
 | `web/air-quality/` | Web app: `api/`, `client/`, `infra/` |
  
 The datasets and JAR files are not included in the repository. Their locations on the cluster are listed in Section 4. The JAR files can be rebuilt from the `speed/` directory using `mvn package`.
+
+---
+ 
+## 7. Project checklist
+ 
+Where each part of the project is covered, in this README and in the video.
+ 
+| Topic | README | Code |
+|---|---|---|
+| App in action, all features | 1 | `web/air-quality/client/src/airquality/AirQualityApp.jsx` |
+| Ingestion to real-time update in the app | 2.2, 5 (Speed layer) | `speed/` |
+| Batch update | 2.1, 5 (Batch layer) | `batch/createAirQualityViews.hql` |
+| Data storage | 2.1 (HDFS, ORC tables), 2.2 (HBase tables) | `batch/createAirQualityTables.hql` |
+| ETL: ingestion, cleaning, transformation | 2.1 | `batch/ingestAirQuality.sh`, `batch/createAirQualityTables.hql` |
+| Queries with joins | 2.4 (each county-day joined to the next day) | `ml/aq_forecast.scala` |
+| Meaningful transformations | 2.1 (monthly category counts, hourly totals, AQI cap), 2.2 (unit and time zone conversion) | `batch/createAirQualityViews.hql`, `speed/Kafka_airquality/.../KafkaAirQualityRecord.java` |
+| Serving layer | 2.3 | `web/air-quality/api/`, `web/air-quality/client/` |
+| Speed layer | 2.2 | `speed/Kafka_airquality/`, `speed/speedlayer_airquality/` |
+| Machine learning | 2.4 | `ml/aq_forecast.scala` |
+| Improvements and optimization | 3 (ORC, totals, row keys, duplicate check, on-demand Spark), 2.5 (TLA+ fix) | |
+| Deployment | 2.3, 5 (Web app) | `web/air-quality/infra/` |
+| Orchestration | 3 (Orchestration) | |
+| Design reasoning and paths not taken | 3 | |
+ 
