@@ -234,9 +234,9 @@ The second experiment identified an actual issue in the implementation. Original
 ```
 cd ~/harshinij/airquality
 bash getAirQuality.sh                  # downloads into airQualityData/
-cd airQualityData && bash ../ingestAirQuality.sh
-beeline -u jdbc:hive2://localhost:10000/default -f createAirQualityTables.hql
-beeline -u jdbc:hive2://localhost:10000/default -f createAirQualityViews.hql
+cd airQualityData && bash ../ingestAirQuality.sh && cd ..
+beeline -u jdbc:hive2://localhost:10000/default -n hadoop -f createAirQualityTables.hql
+beeline -u jdbc:hive2://localhost:10000/default -n hadoop -f createAirQualityViews.hql
 ```
  
 ### Speed layer
