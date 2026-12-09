@@ -226,3 +226,16 @@ In a production environment, I would automate these workflows using a scheduling
 This project demonstrates an end-to-end implementation of the Lambda Architecture using real air quality data. The batch layer processes ten years of historical EPA data, while the speed layer processes live AirNow readings through Kafka and Spark Streaming. Both layers store their results in HBase, which provides data to a publicly accessible web application.
 
 The main design decision was to store totals and counts instead of averages, allowing the speed layer to incrementally update the aggregates produced by the batch layer. Modeling the speed layer with TLA+ helped identify and resolve an ordering issue that could lead to incorrect counts. The Spark ML forecasting results also showed that air quality is highly persistent from one day to the next, with today's AQI providing most of the predictive information.
+
+## **AI use**
+
+I used Claude (Anthropic) as an AI assistant throughout this project. It helped with the following:
+
+- **Code:** Claude drafted portions of the following components, which I then ran, tested, and modified:
+  - The AirNow feeder and Spark Streaming job (`speed/`).
+  - The air quality web page and modifications to the course web application template (`web/air-quality/`).
+  - The TLA+ model of the speed layer (`tla/`).
+- **Debugging:** It helped analyze error messages and logs, including the HBase connection timeout caused by the old cluster address, the Spark classpath error, and the issue where only 10 readings per batch were processed.
+- **Writing:** It assisted in drafting the README and this project report, which I subsequently reviewed and edited.
+
+All remaining coding and the execution, testing, and deployment of the project were done by me.
